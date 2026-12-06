@@ -950,42 +950,39 @@ def admin_management_page():
 def audit_logs_page():
     page_heading("📚 Audit Logs", "Track administrator actions and login activity.")
 
+    def format_ist(df, column):
+        if column in df.columns:
+            timestamps = pd.to_datetime(df[column], errors="coerce", utc=True)
+            df[column] = timestamps.dt.tz_convert(
+                "Asia/Kolkata"
+            ).dt.strftime("%d-%m-%Y %I:%M:%S %p")
+        return df
+
     tab1, tab2 = st.tabs(["Activity Logs", "Admin Login Logs"])
 
     with tab1:
         logs, error = api_request("GET", "/activity-logs/")
 
         if error:
-            st.error(error)
-        elif logs:
+            st.error(f"Could not load activity logs: {error}")
+        elif isinstance(logs, list) and logs:
             df = pd.DataFrame(logs)
-
-            if "created_at" in df.columns:
-                df["created_at"] = pd.to_datetime(
-                    df["created_at"], errors="coerce"
-                ).dt.strftime("%d-%m-%Y %I:%M:%S %p")
-
-            show_table(df, "No activity logs found.")
+            df = format_ist(df, "action_time")
+            show_table(df)
         else:
-            show_table([], "No activity logs found.")
+            st.info("No activity logs found.")
 
     with tab2:
         logs, error = api_request("GET", "/admin-login-logs/")
 
         if error:
-            st.error(error)
-        elif logs:
+            st.error(f"Could not load administrator login logs: {error}")
+        elif isinstance(logs, list) and logs:
             df = pd.DataFrame(logs)
-
-            if "login_time" in df.columns:
-                df["login_time"] = pd.to_datetime(
-                    df["login_time"], errors="coerce"
-                ).dt.strftime("%d-%m-%Y %I:%M:%S %p")
-
-            show_table(df, "No administrator login logs found.")
+            df = format_ist(df, "login_time")
+            show_table(df)
         else:
-            show_table([], "No administrator login logs found.")
-
+            st.info("No administrator login logs found.")
 
 # =========================================================
 # FOOTER / MAIN ROUTER
