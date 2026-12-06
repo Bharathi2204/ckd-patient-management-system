@@ -552,19 +552,24 @@ def patient_registration_page():
                 st.json(result)
 
     patient_id = st.session_state.get("registered_patient_id")
+
     if patient_id:
         st.divider()
         st.subheader("Registration Slip")
         st.write(f"Registration completed for Patient ID: **{patient_id}**")
-        pdf = download_pdf(f"/patients/{patient_id}/registration-slip")
-        if pdf:
-            st.download_button(
-                "⬇️ Download Registration Slip (PDF)",
-                data=pdf,
-                file_name=f"patient_{patient_id}_registration_slip.pdf",
-                mime="application/pdf",
-                use_container_width=True
-            )
+
+        if st.button("⬇️ Download Registration Slip (PDF)", use_container_width=True):
+            pdf = download_pdf(f"/patients/{patient_id}/registration-slip")
+
+            if pdf:
+                st.download_button(
+                    "Save Registration Slip",
+                    data=pdf,
+                    file_name=f"patient_{patient_id}_registration_slip.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key=f"registration_slip_{patient_id}"
+                )
 
 
 # =========================================================
@@ -944,19 +949,42 @@ def admin_management_page():
 # =========================================================
 def audit_logs_page():
     page_heading("📚 Audit Logs", "Track administrator actions and login activity.")
+
     tab1, tab2 = st.tabs(["Activity Logs", "Admin Login Logs"])
+
     with tab1:
         logs, error = api_request("GET", "/activity-logs/")
+
         if error:
             st.error(error)
+        elif logs:
+            df = pd.DataFrame(logs)
+
+            if "created_at" in df.columns:
+                df["created_at"] = pd.to_datetime(
+                    df["created_at"], errors="coerce"
+                ).dt.strftime("%d-%m-%Y %I:%M:%S %p")
+
+            show_table(df, "No activity logs found.")
         else:
-            show_table(logs, "No activity logs found.")
+            show_table([], "No activity logs found.")
+
     with tab2:
         logs, error = api_request("GET", "/admin-login-logs/")
+
         if error:
             st.error(error)
+        elif logs:
+            df = pd.DataFrame(logs)
+
+            if "login_time" in df.columns:
+                df["login_time"] = pd.to_datetime(
+                    df["login_time"], errors="coerce"
+                ).dt.strftime("%d-%m-%Y %I:%M:%S %p")
+
+            show_table(df, "No administrator login logs found.")
         else:
-            show_table(logs, "No administrator login logs found.")
+            show_table([], "No administrator login logs found.")
 
 
 # =========================================================
