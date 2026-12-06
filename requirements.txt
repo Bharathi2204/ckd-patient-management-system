@@ -1,0 +1,15 @@
+pandas
+numpy
+matplotlib
+seaborn
+scikit-learn
+fastapi
+uvicorn
+joblib
+pydantic
+sqlalchemy
+pymysql
+python-dotenv
+streamlit
+reportlab
+requirements.txt

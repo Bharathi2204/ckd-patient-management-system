@@ -1,0 +1,12 @@
+.venv/
+.git/
+.env
+.env.*
+__pycache__/
+*.pyc
+*.ipynb
+chronic_dataset/
+cleaned_datasets/
+preprocessed_datasets/
+database_queries/ckd_backup/
+*.zip

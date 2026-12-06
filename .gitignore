@@ -1,0 +1,36 @@
+# Python environments
+.venv/
+venv/
+env/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Datasets not required for deployment
+chronic_dataset/
+cleaned_datasets/
+preprocessed_datasets/
+
+# Database backups
+database_queries/ckd_backup/
+
+# Unnecessary files
+mlruns/
+*.log
+.DS_Store
+Thumbs.db
+
+# Excluded project files
+Client_Requirements.docx
+Project_details.docx
+code_files/track_ckd_model.ipynb
+
+code_files/*.ipynb
+code_files/test_*.py

@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: ckd-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        value: "3306"
+      - key: DB_NAME
+        value: ckd_prediction
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: CKD_SECRET_KEY
+        sync: false
+
+  - type: web
+    name: ckd-frontend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run code_files/app.py --server.address 0.0.0.0 --server.port $PORT
+    envVars:
+      - key: API_URL
+        sync: false
