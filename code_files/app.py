@@ -325,7 +325,12 @@ def get_patient_predictions(patient_id):
 
 
 def show_table(data, empty_message="No records found."):
-    if isinstance(data, list) and data:
+    if isinstance(data, pd.DataFrame):
+        if not data.empty:
+            st.dataframe(data, use_container_width=True, hide_index=True)
+        else:
+            st.info(empty_message)
+    elif isinstance(data, list) and data:
         st.dataframe(pd.DataFrame(data), use_container_width=True, hide_index=True)
     else:
         st.info(empty_message)
