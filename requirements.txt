@@ -12,4 +12,3 @@ pymysql
 python-dotenv
 streamlit
 reportlab
-requirements.txt
