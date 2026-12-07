@@ -3,6 +3,7 @@ import streamlit as st
 import requests
 import pandas as pd
 from datetime import datetime
+import time
 
 # =========================================================
 # PAGE CONFIGURATION
@@ -14,7 +15,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+# API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+API_URL = os.getenv("API_URL", "https://ckd-backend-9c6p.onrender.com").rstrip("/")
 
 # =========================================================
 # SESSION STATE
@@ -259,40 +261,61 @@ hr { border-color:#D5E0EA !important; }
 def api_request(method, endpoint, payload=None, authenticated=True):
     headers = {}
     token = st.session_state.get("access_token")
+
     if authenticated and token:
         headers["Authorization"] = f"Bearer {token}"
 
-    try:
-        response = requests.request(
-            method=method,
-            url=f"{API_URL}{endpoint}",
-            json=payload,
-            headers=headers,
-            timeout=45
-        )
-        if response.status_code >= 400:
-            try:
-                detail = response.json().get("detail", response.text)
-            except Exception:
-                detail = response.text
-            if response.status_code == 401 and authenticated:
-                st.session_state.access_token = None
-                st.session_state.admin = None
-            return None, str(detail)
+    max_attempts = 6
 
-        if response.status_code == 204 or not response.content:
-            return {}, None
-        content_type = response.headers.get("content-type", "")
-        if "application/json" in content_type:
-            return response.json(), None
-        return response.content, None
+    for attempt in range(max_attempts):
+        try:
+            response = requests.request(
+                method=method,
+                url=f"{API_URL}{endpoint}",
+                json=payload,
+                headers=headers,
+                timeout=20
+            )
 
-    except requests.exceptions.ConnectionError:
-        return None, "Cannot connect to FastAPI. Start the backend server first."
-    except requests.exceptions.Timeout:
-        return None, "The backend request timed out."
-    except Exception as exc:
-        return None, str(exc)
+            # Retry when Render is waking up
+            if response.status_code in (502, 503, 504):
+                if attempt < max_attempts - 1:
+                    time.sleep(5)
+                    continue
+
+            if response.status_code >= 400:
+                try:
+                    detail = response.json().get("detail", response.text)
+                except Exception:
+                    detail = response.text
+
+                if response.status_code == 401 and authenticated:
+                    st.session_state.access_token = None
+                    st.session_state.admin = None
+
+                return None, str(detail)
+
+            if response.status_code == 204 or not response.content:
+                return {}, None
+
+            content_type = response.headers.get("content-type", "")
+
+            if "application/json" in content_type:
+                return response.json(), None
+
+            return response.content, None
+
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as exc:
+            if attempt == max_attempts - 1:
+                return None, "Backend is waking up or unavailable. Please try again."
+
+            time.sleep(5)
+
+        except Exception as exc:
+            return None, str(exc)
+
+    return None, "Unable to connect to the backend."
 
 
 def download_pdf(endpoint):
