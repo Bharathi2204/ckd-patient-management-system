@@ -5,7 +5,7 @@ import hashlib
 import secrets
 import base64
 import json
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -14,13 +14,12 @@ from typing import Optional
 import joblib
 import pandas as pd
 
-from fastapi import (
-    FastAPI, Depends, HTTPException, Header, status
-)
+from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -32,11 +31,8 @@ from reportlab.platypus import (
 
 from database import SessionLocal
 from models import (
-    Patient,
-    Admin,
-    PredictionRecord,
-    AdminLoginLog,
-    ActivityLog
+    Patient, Admin, PredictionRecord,
+    AdminLoginLog, ActivityLog
 )
 
 app = FastAPI(
@@ -57,7 +53,6 @@ if not SECRET_KEY:
     )
 
 BOOTSTRAP_KEY = os.getenv("CKD_BOOTSTRAP_KEY")
-
 TOKEN_EXPIRE_HOURS = 8
 
 MODEL_PATH = (
@@ -66,8 +61,10 @@ MODEL_PATH = (
     / "ckd_median_mode_svm_pipeline.joblib"
 )
 
-model = joblib.load(MODEL_PATH)
+if not MODEL_PATH.exists():
+    raise FileNotFoundError(f"Model file not found: {MODEL_PATH}")
 
+model = joblib.load(MODEL_PATH)
 security = HTTPBearer(auto_error=False)
 
 
@@ -137,7 +134,6 @@ class PredictionInput(BaseModel):
     pcv: float
     wbcc: float
     rbcc: float
-
     rbc: str
     pc: str
     pcc: str
@@ -172,14 +168,12 @@ def get_db():
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-
     password_hash = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt.encode("utf-8"),
         600000
     ).hex()
-
     return f"pbkdf2_sha256${salt}${password_hash}"
 
 
@@ -208,12 +202,12 @@ def verify_password(password: str, stored_hash: str) -> bool:
 # =========================================================
 
 def encode_token(data: dict) -> str:
-    payload = json.dumps(data, separators=(",", ":")).encode()
+    payload = json.dumps(data, separators=(",", ":")).encode("utf-8")
     encoded_payload = base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
     signature = hmac.new(
-        SECRET_KEY.encode(),
-        encoded_payload.encode(),
+        SECRET_KEY.encode("utf-8"),
+        encoded_payload.encode("utf-8"),
         hashlib.sha256
     ).digest()
 
@@ -229,8 +223,8 @@ def decode_token(token: str) -> dict:
         encoded_payload, encoded_signature = token.split(".")
 
         expected_signature = hmac.new(
-            SECRET_KEY.encode(),
-            encoded_payload.encode(),
+            SECRET_KEY.encode("utf-8"),
+            encoded_payload.encode("utf-8"),
             hashlib.sha256
         ).digest()
 
@@ -238,10 +232,7 @@ def decode_token(token: str) -> dict:
             encoded_signature + "=" * (-len(encoded_signature) % 4)
         )
 
-        if not hmac.compare_digest(
-            expected_signature,
-            supplied_signature
-        ):
+        if not hmac.compare_digest(expected_signature, supplied_signature):
             raise ValueError("Invalid token signature")
 
         payload = base64.urlsafe_b64decode(
@@ -250,7 +241,16 @@ def decode_token(token: str) -> dict:
 
         data = json.loads(payload)
 
-        if data.get("exp", 0) < int(datetime.utcnow().timestamp()):
+        if not isinstance(data, dict):
+            raise ValueError("Invalid token payload")
+
+        admin_id = data.get("admin_id")
+        expiry = data.get("exp")
+
+        if not isinstance(admin_id, int) or not isinstance(expiry, (int, float)):
+            raise ValueError("Invalid token fields")
+
+        if expiry <= int(datetime.now(timezone.utc).timestamp()):
             raise ValueError("Token expired")
 
         return data
@@ -275,7 +275,7 @@ def get_current_admin(
     token_data = decode_token(credentials.credentials)
 
     admin = db.query(Admin).filter(
-        Admin.admin_id == token_data.get("admin_id"),
+        Admin.admin_id == token_data["admin_id"],
         Admin.is_active == True
     ).first()
 
@@ -296,8 +296,52 @@ def require_super_admin(
             status_code=403,
             detail="Super Admin permission is required."
         )
-
     return admin
+
+
+# =========================================================
+# SEQUENTIAL ID GENERATION
+# =========================================================
+
+def get_next_id(db: Session, counter_name: str) -> int:
+    """
+    Allocate the next ID while holding a row lock.
+    The counter update and the corresponding INSERT must be committed
+    in the same transaction so a rollback does not consume an ID.
+    """
+    result = db.execute(
+        text("""
+            SELECT last_id
+            FROM id_counters
+            WHERE counter_name = :counter_name
+            FOR UPDATE
+        """),
+        {"counter_name": counter_name}
+    )
+
+    last_id = result.scalar_one_or_none()
+
+    if last_id is None:
+        raise HTTPException(
+            status_code=500,
+            detail=f"ID counter '{counter_name}' is missing."
+        )
+
+    next_id = int(last_id) + 1
+
+    db.execute(
+        text("""
+            UPDATE id_counters
+            SET last_id = :next_id
+            WHERE counter_name = :counter_name
+        """),
+        {
+            "next_id": next_id,
+            "counter_name": counter_name
+        }
+    )
+
+    return next_id
 
 
 # =========================================================
@@ -312,12 +356,12 @@ def log_activity(
     details: Optional[str] = None
 ):
     activity = ActivityLog(
+        activity_id=get_next_id(db, "activity_logs"),
         admin_id=admin_id,
         action_type=action_type,
         target_record_id=target_record_id,
         details=details
     )
-
     db.add(activity)
     db.commit()
 
@@ -339,8 +383,7 @@ def bootstrap_first_admin(
         )
 
     if not x_bootstrap_key or not hmac.compare_digest(
-        x_bootstrap_key,
-        BOOTSTRAP_KEY
+        x_bootstrap_key, BOOTSTRAP_KEY
     ):
         raise HTTPException(
             status_code=403,
@@ -398,17 +441,16 @@ def admin_login(
         Admin.email == login_data.email
     ).first()
 
-    if not admin or not verify_password(
-        login_data.password,
-        admin.password_hash
-    ) or not admin.is_active:
-
-        db.add(
-            AdminLoginLog(
-                admin_id=admin.admin_id if admin else None,
-                login_status="failed"
-            )
-        )
+    if (
+        not admin
+        or not verify_password(login_data.password, admin.password_hash)
+        or not admin.is_active
+    ):
+        db.add(AdminLoginLog(
+            log_id=get_next_id(db, "admin_login_logs"),
+            admin_id=admin.admin_id if admin else None,
+            login_status="failed"
+        ))
         db.commit()
 
         raise HTTPException(
@@ -416,16 +458,14 @@ def admin_login(
             detail="Invalid email or password."
         )
 
-    db.add(
-        AdminLoginLog(
-            admin_id=admin.admin_id,
-            login_status="success"
-        )
-    )
-
+    db.add(AdminLoginLog(
+        log_id=get_next_id(db, "admin_login_logs"),
+        admin_id=admin.admin_id,
+        login_status="success"
+    ))
     db.commit()
 
-    expiry = datetime.utcnow() + timedelta(
+    expiry = datetime.now(timezone.utc) + timedelta(
         hours=TOKEN_EXPIRE_HOURS
     )
 
@@ -460,7 +500,7 @@ def get_logged_in_admin(
 
 
 # =========================================================
-# CREATE ADDITIONAL ADMINS
+# ADMIN MANAGEMENT
 # =========================================================
 
 @app.post("/admins/", status_code=201)
@@ -520,9 +560,7 @@ def get_admins(
     db: Session = Depends(get_db),
     admin: Admin = Depends(require_super_admin)
 ):
-    records = db.query(Admin).order_by(
-        Admin.admin_id
-    ).all()
+    records = db.query(Admin).order_by(Admin.admin_id).all()
 
     return [
         {
@@ -536,7 +574,6 @@ def get_admins(
         }
         for item in records
     ]
-
 
 
 @app.put("/admins/{admin_id}/status")
@@ -608,7 +645,10 @@ def create_patient(
     db: Session = Depends(get_db),
     admin: Admin = Depends(get_current_admin)
 ):
-    patient = Patient(**patient_data.model_dump())
+    patient = Patient(
+        patient_id=get_next_id(db, "patients"),
+        **patient_data.model_dump()
+    )
 
     db.add(patient)
     db.commit()
@@ -635,10 +675,6 @@ def create_patient(
     }
 
 
-# =========================================================
-# GET ALL PATIENTS
-# =========================================================
-
 @app.get("/patients/")
 def get_all_patients(
     db: Session = Depends(get_db),
@@ -662,9 +698,6 @@ def get_all_patients(
         for patient in patients
     ]
 
-# =========================================================
-# GET PATIENT BY ID
-# =========================================================
 
 @app.get("/patients/{patient_id}")
 def get_patient_by_id(
@@ -677,10 +710,7 @@ def get_patient_by_id(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     return {
         "patient_id": patient.patient_id,
@@ -694,10 +724,6 @@ def get_patient_by_id(
     }
 
 
-# =========================================================
-# UPDATE PATIENT
-# =========================================================
-
 @app.put("/patients/{patient_id}")
 def update_patient(
     patient_id: int,
@@ -710,14 +736,9 @@ def update_patient(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
-    for key, value in patient_data.model_dump(
-        exclude_unset=True
-    ).items():
+    for key, value in patient_data.model_dump(exclude_unset=True).items():
         setattr(patient, key, value)
 
     db.commit()
@@ -744,10 +765,6 @@ def update_patient(
     }
 
 
-# =========================================================
-# DELETE PATIENT
-# =========================================================
-
 @app.delete("/patients/{patient_id}")
 def delete_patient(
     patient_id: int,
@@ -759,10 +776,7 @@ def delete_patient(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     prediction = db.query(PredictionRecord).filter(
         PredictionRecord.patient_id == patient_id
@@ -803,27 +817,19 @@ def create_prediction(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
-    input_data = prediction_data.model_dump(
-        exclude={"patient_id"}
-    )
-
+    input_data = prediction_data.model_dump(exclude={"patient_id"})
     input_df = pd.DataFrame([input_data])
 
     result = int(model.predict(input_df)[0])
     probabilities = model.predict_proba(input_df)[0]
-
     confidence = float(max(probabilities)) * 100
 
-    prediction_label = (
-        "CKD" if result == 0 else "Not CKD"
-    )
+    prediction_label = "CKD" if result == 0 else "Not CKD"
 
     record = PredictionRecord(
+        record_id=get_next_id(db, "prediction_records"),
         patient_id=prediction_data.patient_id,
         **input_data,
         prediction=prediction_label,
@@ -869,10 +875,7 @@ def get_patient_predictions(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     records = db.query(PredictionRecord).filter(
         PredictionRecord.patient_id == patient_id
@@ -895,6 +898,8 @@ def get_patient_predictions(
         }
         for record in records
     ]
+
+
 # =========================================================
 # ALL PREDICTION RECORDS
 # =========================================================
@@ -947,6 +952,7 @@ def get_all_predictions(
         for record in records
     ]
 
+
 # =========================================================
 # VERIFY PREDICTION RESULT
 # =========================================================
@@ -976,7 +982,7 @@ def verify_prediction(
 
     record.actual_result = verification.actual_result
     record.verified_by = admin.admin_id
-    record.verified_at = datetime.utcnow()
+    record.verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
     db.commit()
     db.refresh(record)
@@ -999,6 +1005,7 @@ def verify_prediction(
         "verified_by": admin.admin_name,
         "verified_at": record.verified_at.isoformat() if record.verified_at else None
     }
+
 
 # =========================================================
 # VERIFIED RESULTS
@@ -1080,6 +1087,7 @@ def get_admin_login_logs(
         for log in logs
     ]
 
+
 # =========================================================
 # PDF HELPERS
 # =========================================================
@@ -1098,40 +1106,22 @@ def create_pdf(title: str, content: list) -> BytesIO:
 
     styles = getSampleStyleSheet()
 
-    styles.add(
-        ParagraphStyle(
-            name="ReportTitle",
-            parent=styles["Title"],
-            textColor=colors.HexColor("#12345A"),
-            fontSize=19,
-            leading=24,
-            spaceAfter=8
-        )
-    )
-
-    styles.add(
-        ParagraphStyle(
-            name="SectionHeading",
-            parent=styles["Heading2"],
-            textColor=colors.HexColor("#176B87"),
-            fontSize=12,
-            leading=16,
-            spaceBefore=12,
-            spaceAfter=6
-        )
-    )
+    styles.add(ParagraphStyle(
+        name="ReportTitle",
+        parent=styles["Title"],
+        textColor=colors.HexColor("#12345A"),
+        fontSize=19,
+        leading=24,
+        spaceAfter=8
+    ))
 
     story = [
         Paragraph(title, styles["ReportTitle"]),
-        Paragraph(
-            "CKD Patient Management System",
-            styles["Normal"]
-        ),
+        Paragraph("CKD Patient Management System", styles["Normal"]),
         Spacer(1, 12)
     ]
 
     story.extend(content)
-
     document.build(story)
     buffer.seek(0)
 
@@ -1164,13 +1154,15 @@ def make_table(rows):
         formatted_row = []
 
         for value in row:
-            text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            text = (
+                str(value)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
 
             style = header_style if row_index == 0 else cell_style
-
-            formatted_row.append(
-                Paragraph(text, style)
-            )
+            formatted_row.append(Paragraph(text, style))
 
         formatted_rows.append(formatted_row)
 
@@ -1222,10 +1214,7 @@ def download_registration_slip(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     rows = [
         ["Field", "Patient Information"],
@@ -1294,10 +1283,7 @@ def download_patient_report(
     ).first()
 
     if not patient:
-        raise HTTPException(
-            status_code=404,
-            detail="Patient not found."
-        )
+        raise HTTPException(status_code=404, detail="Patient not found.")
 
     records = db.query(PredictionRecord).filter(
         PredictionRecord.patient_id == patient_id
@@ -1306,14 +1292,10 @@ def download_patient_report(
         PredictionRecord.record_id.asc()
     ).all()
 
-    content = []
-
-    content.append(
-        Paragraph(
-            "PATIENT DETAILS",
-            getSampleStyleSheet()["Heading2"]
-        )
-    )
+    styles = getSampleStyleSheet()
+    content = [
+        Paragraph("PATIENT DETAILS", styles["Heading2"])
+    ]
 
     patient_rows = [
         ["Field", "Information"],
@@ -1327,39 +1309,31 @@ def download_patient_report(
         ["Registration Date", display_value(patient.created_at)]
     ]
 
-    content.append(make_table(patient_rows))
-    content.append(Spacer(1, 14))
+    content.extend([make_table(patient_rows), Spacer(1, 14)])
 
-    content.append(
-        Paragraph(
-            f"PREDICTION HISTORY ({len(records)} records)",
-            getSampleStyleSheet()["Heading2"]
-        )
-    )
+    content.append(Paragraph(
+        f"PREDICTION HISTORY ({len(records)} records)",
+        styles["Heading2"]
+    ))
 
     if not records:
-        content.append(
-            Paragraph(
-                "No prediction records are available.",
-                getSampleStyleSheet()["Normal"]
-            )
-        )
+        content.append(Paragraph(
+            "No prediction records are available.",
+            styles["Normal"]
+        ))
+
+    clinical_fields = [
+        "age", "bp", "sg", "al", "su", "bgr", "bu",
+        "sc", "sod", "pot", "hemo", "pcv", "wbcc",
+        "rbcc", "rbc", "pc", "pcc", "ba", "htn",
+        "dm", "cad", "appet", "pe", "ane"
+    ]
 
     for index, record in enumerate(records, start=1):
-
-        content.append(
-            Paragraph(
-                f"Prediction Record {index} — ID: {record.record_id}",
-                getSampleStyleSheet()["Heading3"]
-            )
-        )
-
-        clinical_fields = [
-            "age", "bp", "sg", "al", "su", "bgr", "bu",
-            "sc", "sod", "pot", "hemo", "pcv", "wbcc",
-            "rbcc", "rbc", "pc", "pcc", "ba", "htn",
-            "dm", "cad", "appet", "pe", "ane"
-        ]
+        content.append(Paragraph(
+            f"Prediction Record {index} — ID: {record.record_id}",
+            styles["Heading3"]
+        ))
 
         prediction_rows = [
             ["Field", "Recorded Value"],
@@ -1377,34 +1351,26 @@ def download_patient_report(
                 display_value(getattr(record, field))
             ])
 
-        content.append(make_table(prediction_rows))
-        content.append(Spacer(1, 12))
+        content.extend([make_table(prediction_rows), Spacer(1, 12)])
 
-    content.append(Spacer(1, 12))
-    content.append(
-        Paragraph(
-            "IMPORTANT MEDICAL DISCLAIMER",
-            getSampleStyleSheet()["Heading2"]
-        )
-    )
-    content.append(
+    content.extend([
+        Spacer(1, 12),
+        Paragraph("IMPORTANT MEDICAL DISCLAIMER", styles["Heading2"]),
         Paragraph(
             "Machine-learning predictions are decision-support outputs "
             "and are not medical diagnoses. A verified result represents "
             "the result entered by an authorized administrator and should "
             "be interpreted alongside the relevant clinical records and "
             "assessment by a qualified healthcare professional.",
-            getSampleStyleSheet()["Normal"]
-        )
-    )
-
-    content.append(Spacer(1, 12))
-    content.append(
+            styles["Normal"]
+        ),
+        Spacer(1, 12),
         Paragraph(
-            f"Report generated: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}",
-            getSampleStyleSheet()["Normal"]
+            f"Report generated: "
+            f"{datetime.now(timezone.utc).strftime('%d-%m-%Y %I:%M %p')} UTC",
+            styles["Normal"]
         )
-    )
+    ])
 
     pdf = create_pdf("Complete Patient Medical Report", content)
 

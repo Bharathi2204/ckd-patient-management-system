@@ -9,7 +9,7 @@ from database import Base
 class Patient(Base):
     __tablename__ = "patients"
 
-    patient_id = Column(Integer, primary_key=True, autoincrement=True)
+    patient_id = Column(Integer, primary_key=True, autoincrement=False)
     name = Column(String(100), nullable=False)
     age = Column(Integer)
     address = Column(Text)
@@ -36,8 +36,12 @@ class Admin(Base):
 class PredictionRecord(Base):
     __tablename__ = "prediction_records"
 
-    record_id = Column(Integer, primary_key=True, autoincrement=True)
-    patient_id = Column(Integer, ForeignKey("patients.patient_id"), nullable=False)
+    record_id = Column(Integer, primary_key=True, autoincrement=False)
+    patient_id = Column(
+        Integer,
+        ForeignKey("patients.patient_id"),
+        nullable=False
+    )
 
     age = Column(Integer)
     bp = Column(DECIMAL(6, 2))
@@ -69,7 +73,10 @@ class PredictionRecord(Base):
     confidence = Column(DECIMAL(5, 2))
     actual_result = Column(Enum("CKD", "Not CKD"), nullable=True)
 
-    visit_datetime = Column(DateTime, server_default=func.current_timestamp())
+    visit_datetime = Column(
+        DateTime,
+        server_default=func.current_timestamp()
+    )
     verified_by = Column(
         Integer,
         ForeignKey("admins.admin_id", ondelete="RESTRICT")
@@ -81,7 +88,7 @@ class PredictionRecord(Base):
 class AdminLoginLog(Base):
     __tablename__ = "admin_login_logs"
 
-    log_id = Column(Integer, primary_key=True, autoincrement=True)
+    log_id = Column(Integer, primary_key=True, autoincrement=False)
     admin_id = Column(
         Integer,
         ForeignKey("admins.admin_id", ondelete="RESTRICT")
@@ -93,7 +100,7 @@ class AdminLoginLog(Base):
 class ActivityLog(Base):
     __tablename__ = "activity_logs"
 
-    activity_id = Column(Integer, primary_key=True, autoincrement=True)
+    activity_id = Column(Integer, primary_key=True, autoincrement=False)
     admin_id = Column(
         Integer,
         ForeignKey("admins.admin_id", ondelete="RESTRICT"),
